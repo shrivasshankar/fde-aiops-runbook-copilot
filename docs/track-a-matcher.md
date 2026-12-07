@@ -63,6 +63,10 @@ python evaluate_matcher.py --dataset synthetic         # smoke test, hand-writte
 python scripts/fetch_loghub.py                         # ~1.7 MB, git-ignored, see data/README.md
 python evaluate_matcher.py --dataset loghub --csv-dir results
 python evaluate_matcher.py --dataset loghub --ngram-max 2   # unigrams + bigrams
+
+# Optional second method (downloads a pinned ~31 MB model on first run):
+python -m pip install "model2vec>=0.12,<0.13"     # same as the 'embeddings' extra in pyproject.toml
+python evaluate_matcher.py --dataset loghub --method embedding --csv-dir results
 ```
 
 **Split.** Examples are sorted by time (Loghub: line order). The oldest 70% become history and
@@ -83,7 +87,7 @@ because no in-scope item had zero candidates.
 
 ## Results (measured 2026-12-06, unigrams, Loghub commit `dd61d09`)
 
-Full output: `results/loghub_ngram1.md` and `results/loghub_ngram2.md`; CSVs in `results/`.
+Full output: `results/loghub_ngram1.md` and `results/loghub_ngram2.md`; CSVs in `results/`. TF-IDF uses the standard library only.
 
 **Proxy task warning:** Loghub has no runbooks. Each line's label is its log *template*
 (`EventId`), so this measures "does the matcher group lines with the same structure?", not
@@ -151,6 +155,78 @@ Full output: `results/loghub_ngram1.md` and `results/loghub_ngram2.md`; CSVs in 
   ranked the right runbook first but scored only 0.59 and 0.71, so on short, reworded ticket
   text 0.85 may be too strict. That needs
   real ticket data to settle.
+
+## Second method: static embeddings (optional)
+
+`EmbeddingMatcher` uses the same normalization, tie-break and fail-closed gate as the
+TF-IDF matcher. Only the similarity function is swapped, for cosine similarity between
+[model2vec](https://github.com/MinishLab/model2vec) static sentence embeddings
+(`minishlab/potion-base-8M`, revision `bf8b056`, MIT license).
+
+- **Why model2vec:** it needs numpy, not PyTorch, and the whole Loghub run takes about 5
+  seconds on a laptop CPU. sentence-transformers would pull in PyTorch, which is hundreds of
+  MB.
+- **Kept optional:** it sits behind the `embeddings` extra and is imported only when you ask
+  for it. CI and the baseline never need it; its tests skip when numpy is absent.
+
+Results were measured 2026-12-06 with the same split and data as above. The full output is in
+`results/loghub_embedding.md`.
+
+**All test lines**: precision / recall / coverage, TF-IDF vs embedding
+
+| System | Method | no gate | 0.50 | 0.75 | 0.85 (contract) | 0.95 | false sugg. on out-of-scope (none → 0.85) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Linux | TF-IDF | 87.1% / 100.0% / 92.7% | 98.6% / 88.4% / 72.3% | 100.0% / 88.4% / 71.3% | 100.0% / 88.4% / 71.3% | 100.0% / 75.4% / 60.8% | 72 → 0 of 116 |
+|  | embedding | 79.0% / 97.9% / 100.0% | 87.0% / 97.9% / 90.8% | 95.2% / 97.9% / 83.0% | 97.7% / 97.9% / 80.8% | 97.7% / 88.4% / 73.0% | 116 → 1 of 116 |
+| OpenSSH | TF-IDF | 99.8% / 100.0% / 100.0% | 100.0% / 99.8% / 99.7% | 100.0% / 99.5% / 99.3% | 100.0% / 99.5% / 99.3% | 100.0% / 99.5% / 99.3% | 1 → 0 of 1 |
+|  | embedding | 99.8% / 100.0% / 100.0% | 99.8% / 100.0% / 100.0% | 100.0% / 100.0% / 99.8% | 100.0% / 99.8% / 99.7% | 100.0% / 99.7% / 99.5% | 1 → 0 of 1 |
+| Apache | TF-IDF | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 0 → 0 of 0 |
+|  | embedding | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 0 → 0 of 0 |
+| Zookeeper | TF-IDF | 98.2% / 100.0% / 99.8% | 99.5% / 99.7% / 98.2% | 99.5% / 99.7% / 98.2% | 99.7% / 99.7% / 98.0% | 100.0% / 99.7% / 97.7% | 11 → 2 of 12 |
+|  | embedding | 98.0% / 100.0% / 100.0% | 98.3% / 100.0% / 99.7% | 99.5% / 99.7% / 98.2% | 99.5% / 99.7% / 98.2% | 99.5% / 99.7% / 98.2% | 12 → 3 of 12 |
+| HDFS | TF-IDF | 99.5% / 100.0% / 100.0% | 99.5% / 100.0% / 100.0% | 99.7% / 100.0% / 99.8% | 100.0% / 99.7% / 99.2% | 100.0% / 99.5% / 99.0% | 3 → 0 of 3 |
+|  | embedding | 99.0% / 99.5% / 100.0% | 99.0% / 99.5% / 100.0% | 99.0% / 99.5% / 100.0% | 99.5% / 99.5% / 99.5% | 100.0% / 99.5% / 99.0% | 3 → 3 of 3 |
+
+**Deduplicated test lines**: precision / recall / coverage, TF-IDF vs embedding
+
+| System | Method | no gate | 0.50 | 0.75 | 0.85 (contract) | 0.95 | false sugg. on out-of-scope (none → 0.85) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Linux | TF-IDF | 24.7% / 100.0% / 77.4% | 76.9% / 90.9% / 22.6% | 100.0% / 90.9% / 17.4% | 100.0% / 90.9% / 17.4% | 100.0% / 86.4% / 16.5% | 67 → 0 of 93 |
+|  | embedding | 18.3% / 95.5% / 100.0% | 26.6% / 95.5% / 68.7% | 63.6% / 95.5% / 28.7% | 91.3% / 95.5% / 20.0% | 95.2% / 90.9% / 18.3% | 93 → 1 of 93 |
+| OpenSSH | TF-IDF | 97.6% / 100.0% / 100.0% | 100.0% / 97.6% / 95.2% | 100.0% / 92.7% / 90.5% | 100.0% / 92.7% / 90.5% | 100.0% / 92.7% / 90.5% | 1 → 0 of 1 |
+|  | embedding | 97.6% / 100.0% / 100.0% | 97.6% / 100.0% / 100.0% | 100.0% / 100.0% / 97.6% | 100.0% / 97.6% / 95.2% | 100.0% / 95.1% / 92.9% | 1 → 0 of 1 |
+| Apache | TF-IDF | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 0 → 0 of 0 |
+|  | embedding | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 100.0% / 100.0% / 100.0% | 0 → 0 of 0 |
+| Zookeeper | TF-IDF | 75.0% / 100.0% / 97.3% | 89.3% / 92.6% / 75.7% | 89.3% / 92.6% / 75.7% | 92.6% / 92.6% / 73.0% | 100.0% / 92.6% / 67.6% | 9 → 2 of 10 |
+|  | embedding | 73.0% / 100.0% / 100.0% | 77.1% / 100.0% / 94.6% | 89.3% / 92.6% / 75.7% | 89.3% / 92.6% / 75.7% | 89.3% / 92.6% / 75.7% | 10 → 3 of 10 |
+| HDFS | TF-IDF | 85.7% / 100.0% / 100.0% | 85.7% / 100.0% / 100.0% | 92.3% / 100.0% / 92.9% | 100.0% / 91.7% / 78.6% | 100.0% / 83.3% / 71.4% | 2 → 0 of 2 |
+|  | embedding | 71.4% / 83.3% / 100.0% | 71.4% / 83.3% / 100.0% | 71.4% / 83.3% / 100.0% | 83.3% / 83.3% / 85.7% | 100.0% / 83.3% / 71.4% | 2 → 2 of 2 |
+
+### What the comparison shows
+
+- **The two methods' scores are not on the same scale.** Embedding similarities run higher.
+  At the same 0.85 threshold, embeddings suggest more often: higher recall and coverage,
+  lower precision. Linux, all lines: recall 97.9% vs 88.4%, precision 97.7% vs 100%.
+  A fair comparison picks each method's threshold for a target precision. Reusing the
+  contract's 0.85 for both is not that.
+- **Embeddings are worse at abstaining.** Almost any two texts get some positive similarity, so
+  `NO_CANDIDATES` never happened and coverage with no gate is 100% everywhere. At 0.85,
+  embeddings still made wrong suggestions on both unseen HDFS incidents, 3 of 10 distinct
+  Zookeeper ones, and 1 of 93 distinct Linux ones. TF-IDF made 0, 2 and 0.
+- **They are not better at telling templates apart here.** On distinct HDFS lines, embeddings
+  reach only 83.3% recall even with no gate (TF-IDF: 100%). A general-English model blurs
+  log lines that differ in one or two key words.
+- **Where they help:** distinct Linux lines at 0.85 have recall 95.5% vs 90.9%, and OpenSSH
+  97.6% vs 92.7%. That is consistent with embeddings tolerating wording differences. Given
+  the small distinct-line counts (22 in-scope Linux lines, 41 OpenSSH), each point is one or
+  two lines.
+- **Verdict on this data:** TF-IDF stays the default. It is as good or better on precision and
+  abstention, which matter most for a human-approval gate, and it has no dependencies.
+  Embeddings might do better on real, freely worded tickets, where paraphrase matters more
+  than in machine-generated logs. That is untested here.
+- **The synthetic set points the same way and is still not evidence.** With 8 tickets,
+  embeddings make 2 correct suggestions at 0.85 where TF-IDF makes none. At 0.50–0.60 they
+  also wrongly suggest something for 1–2 of the 3 unseen incidents.
 
 ## Known limitations
 
