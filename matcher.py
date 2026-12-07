@@ -1,5 +1,9 @@
 """
-Track A: Log / Ticket Similarity Matcher (Python standard library only).
+Track A: Log / Ticket Similarity Matcher.
+
+TfidfMatcher (the baseline) uses the Python standard library only. EmbeddingMatcher is
+an optional second method for comparison; it needs the "embeddings" extra
+(model2vec + numpy) and is imported lazily, so the baseline never requires it.
 
 Given the text of a new incident (an error log line or ticket description), find the
 most similar *historical, resolved* tickets and suggest the runbook that fixed them.
@@ -177,26 +181,19 @@ def _parse_time(value: str) -> float:
 # ---------------------------------------------------------------------------
 
 
-class TfidfMatcher:
-    """TF-IDF / cosine-similarity nearest-neighbour matcher.
+class _NearestNeighbourMatcher:
+    """Shared ranking, tie-break and confidence gate.
 
-    The vocabulary and IDF weights are fitted on the historical tickets only and are
-    never updated by queries: fitting on the incoming tickets would mean training on
-    the very data we are trying to evaluate (leakage).
+    Subclasses only decide *how similar* a query is to each historical ticket
+    (_similarities). Everything else (the fail-closed contract, tie-breaking,
+    top-k) is identical, so a comparison between methods measures the similarity
+    function and nothing else.
     """
 
-    def __init__(
-        self,
-        tickets: Iterable[HistoricalTicket],
-        threshold: float = 0.85,
-        ngram_max: int = 1,
-    ) -> None:
+    def __init__(self, tickets: Iterable[HistoricalTicket], threshold: float = 0.85) -> None:
         if not 0.0 <= threshold <= 1.0:
             raise ValueError(f"threshold must be in [0, 1], got {threshold}")
-        if ngram_max < 1:
-            raise ValueError("ngram_max must be >= 1")
         self.threshold = threshold
-        self.ngram_max = ngram_max
         self.tickets: list[HistoricalTicket] = list(tickets)
         # Parsing timestamps up front means bad history data fails loudly at load
         # time, which is when a human is watching, instead of during matching.
@@ -204,48 +201,20 @@ class TfidfMatcher:
         if len(self._time_of) != len(self.tickets):
             raise ValueError("ticket_id values must be unique")
 
-        feats = [_features(normalize(t.text), ngram_max) for t in self.tickets]
-        n_docs = len(feats)
-        df: Counter[str] = Counter()
-        for f in feats:
-            df.update(f.keys())
-        # Smoothed IDF (same formula as scikit-learn's default):
-        #   idf(t) = ln((1 + N) / (1 + df(t))) + 1
-        # The +1s keep it finite for unseen terms and > 0 for terms in every ticket.
-        self._idf = {term: math.log((1 + n_docs) / (1 + d)) + 1.0 for term, d in df.items()}
-        # Weight given to a query term never seen in history (df = 0): the maximum.
-        self._unseen_idf = math.log(1 + n_docs) + 1.0
-        self._vectors = [self._vectorize(f, query=False) for f in feats]
-
-    def _vectorize(self, feats: Counter[str], query: bool) -> dict[str, float]:
-        vec: dict[str, float] = {}
-        for term, count in feats.items():
-            idf = self._idf.get(term)
-            if idf is None:
-                if not query:
-                    continue
-                # Design choice: unseen query terms still count toward the query's
-                # length (norm). Dropping them (as many libraries do) would let a
-                # long, mostly-novel log score 1.0 against a ticket that shares one
-                # word. Keeping them lowers the score when the query is mostly new.
-                idf = self._unseen_idf
-            # Sublinear TF: a word repeated 10 times is not 10x more important.
-            vec[term] = (1.0 + math.log(count)) * idf
-        norm = math.sqrt(sum(w * w for w in vec.values()))
-        return {t: w / norm for t, w in vec.items()} if norm else {}
+    def _similarities(self, tokens: list[str]) -> list[float]:
+        """Similarity of the (normalized, non-empty) query to each ticket, in order."""
+        raise NotImplementedError
 
     def _score_all(self, text: str) -> list[Candidate]:
         tokens = normalize(text)
         if not self.tickets or not tokens or not _has_signal(tokens):
             return []
-        q = self._vectorize(_features(tokens, self.ngram_max), query=True)
         cands = []
-        for ticket, vec in zip(self.tickets, self._vectors):
-            # Sparse dot product: iterate over the smaller vector.
-            small, big = (q, vec) if len(q) <= len(vec) else (vec, q)
-            score = round(sum(w * big.get(t, 0.0) for t, w in small.items()), SCORE_DECIMALS)
+        for ticket, sim in zip(self.tickets, self._similarities(tokens)):
+            score = round(float(sim), SCORE_DECIMALS)
+            # Embedding cosine can be negative; anything <= 0 is "no similarity".
             if score > 0.0:
-                cands.append(Candidate(ticket.ticket_id, ticket.runbook_id, score, ticket.resolved_at))
+                cands.append(Candidate(ticket.ticket_id, ticket.runbook_id, min(score, 1.0), ticket.resolved_at))
         return cands
 
     def _sort_key(self, cand: Candidate, time: float) -> tuple:
@@ -284,6 +253,116 @@ class TfidfMatcher:
         if top.score >= thr:
             return MatchResult(top.runbook_id, top.score, MATCHED)
         return MatchResult(None, top.score, BELOW_THRESHOLD)
+
+
+class TfidfMatcher(_NearestNeighbourMatcher):
+    """TF-IDF / cosine-similarity nearest-neighbour matcher (standard library only).
+
+    The vocabulary and IDF weights are fitted on the historical tickets only and are
+    never updated by queries: fitting on the incoming tickets would mean training on
+    the very data we are trying to evaluate (leakage).
+    """
+
+    def __init__(
+        self,
+        tickets: Iterable[HistoricalTicket],
+        threshold: float = 0.85,
+        ngram_max: int = 1,
+    ) -> None:
+        super().__init__(tickets, threshold)
+        if ngram_max < 1:
+            raise ValueError("ngram_max must be >= 1")
+        self.ngram_max = ngram_max
+
+        feats = [_features(normalize(t.text), ngram_max) for t in self.tickets]
+        n_docs = len(feats)
+        df: Counter[str] = Counter()
+        for f in feats:
+            df.update(f.keys())
+        # Smoothed IDF (same formula as scikit-learn's default):
+        #   idf(t) = ln((1 + N) / (1 + df(t))) + 1
+        # The +1s keep it finite for unseen terms and > 0 for terms in every ticket.
+        self._idf = {term: math.log((1 + n_docs) / (1 + d)) + 1.0 for term, d in df.items()}
+        # Weight given to a query term never seen in history (df = 0): the maximum.
+        self._unseen_idf = math.log(1 + n_docs) + 1.0
+        self._vectors = [self._vectorize(f, query=False) for f in feats]
+
+    def _vectorize(self, feats: Counter[str], query: bool) -> dict[str, float]:
+        vec: dict[str, float] = {}
+        for term, count in feats.items():
+            idf = self._idf.get(term)
+            if idf is None:
+                if not query:
+                    continue
+                # Design choice: unseen query terms still count toward the query's
+                # length (norm). Dropping them (as many libraries do) would let a
+                # long, mostly-novel log score 1.0 against a ticket that shares one
+                # word. Keeping them lowers the score when the query is mostly new.
+                idf = self._unseen_idf
+            # Sublinear TF: a word repeated 10 times is not 10x more important.
+            vec[term] = (1.0 + math.log(count)) * idf
+        norm = math.sqrt(sum(w * w for w in vec.values()))
+        return {t: w / norm for t, w in vec.items()} if norm else {}
+
+    def _similarities(self, tokens: list[str]) -> list[float]:
+        q = self._vectorize(_features(tokens, self.ngram_max), query=True)
+        sims = []
+        for vec in self._vectors:
+            # Sparse dot product: iterate over the smaller vector.
+            small, big = (q, vec) if len(q) <= len(vec) else (vec, q)
+            sims.append(sum(w * big.get(t, 0.0) for t, w in small.items()))
+        return sims
+
+
+# Pinned so results are reproducible: model2vec's from_pretrained() has no revision
+# argument, so we download this exact snapshot with huggingface_hub and load it
+# from the local cache. The model is MIT-licensed, ~31 MB, and needs no PyTorch.
+EMBEDDING_MODEL = "minishlab/potion-base-8M"
+EMBEDDING_REVISION = "bf8b056651a2c21b8d2565580b8569da283cab23"
+_EMBEDDING_FILES = ["config.json", "model.safetensors", "tokenizer.json", "modules.json"]
+
+
+def load_embedding_model():  # pragma: no cover - needs the optional extra and network
+    """Load the pinned model2vec static embedding model (optional 'embeddings' extra)."""
+    try:
+        from huggingface_hub import snapshot_download
+        from model2vec import StaticModel
+    except ImportError as exc:
+        raise ImportError(
+            "EmbeddingMatcher needs the optional extra: pip install '.[embeddings]'"
+        ) from exc
+    path = snapshot_download(EMBEDDING_MODEL, revision=EMBEDDING_REVISION, allow_patterns=_EMBEDDING_FILES)
+    return StaticModel.from_pretrained(path, force_download=False)
+
+
+class EmbeddingMatcher(_NearestNeighbourMatcher):
+    """Optional second method: cosine similarity of static sentence embeddings.
+
+    Uses the same normalized text as TfidfMatcher (tokens joined with spaces), so the
+    comparison isolates the scoring method. `model` is anything with
+    encode(list[str]) -> 2-D numpy array; by default the pinned model2vec model.
+    Unlike TF-IDF, embeddings give *some* similarity to almost any two texts, so
+    NO_CANDIDATES is rare and the threshold does almost all the gating.
+    """
+
+    def __init__(self, tickets: Iterable[HistoricalTicket], threshold: float = 0.85, model=None) -> None:
+        super().__init__(tickets, threshold)
+        import numpy as np  # only needed for this optional method
+
+        self._np = np
+        self._model = model if model is not None else load_embedding_model()
+        texts = [" ".join(normalize(t.text)) for t in self.tickets]
+        self._matrix = self._unit_rows(self._model.encode(texts)) if texts else None
+
+    def _unit_rows(self, m):
+        m = self._np.asarray(m, dtype=self._np.float64)
+        norms = self._np.linalg.norm(m, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0  # an all-zero embedding stays zero (similarity 0)
+        return m / norms
+
+    def _similarities(self, tokens: list[str]) -> list[float]:
+        q = self._unit_rows(self._model.encode([" ".join(tokens)]))[0]
+        return (self._matrix @ q).tolist()
 
 
 # ---------------------------------------------------------------------------

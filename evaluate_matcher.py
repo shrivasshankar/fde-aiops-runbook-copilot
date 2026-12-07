@@ -31,6 +31,7 @@ normalized repeats of a history item, and a majority-class baseline.
 Usage
 -----
     python evaluate_matcher.py --dataset synthetic
+    python evaluate_matcher.py --dataset synthetic --method embedding   # optional extra
     python scripts/fetch_loghub.py            # downloads ~1.7 MB, see data/README.md
     python evaluate_matcher.py --dataset loghub --csv-dir results
 """
@@ -47,6 +48,7 @@ from pathlib import Path
 
 from matcher import (
     DEFAULT_HISTORY_PATH,
+    EMBEDDING_MODEL,
     NO_CANDIDATES,
     HistoricalTicket,
     TfidfMatcher,
@@ -119,8 +121,12 @@ def time_split(examples: list[Example], train_frac: float = 0.7) -> tuple[list[E
     return ordered[:cut], ordered[cut:]
 
 
-def build_matcher(history: list[Example], ngram_max: int = 1) -> TfidfMatcher:
+def build_matcher(history: list[Example], ngram_max: int = 1, method: str = "tfidf", model=None):
     tickets = [HistoricalTicket(e.id, e.text, e.label, e.time) for e in history]
+    if method == "embedding":
+        from matcher import EmbeddingMatcher  # optional extra, imported only when asked for
+
+        return EmbeddingMatcher(tickets, threshold=0.0, model=model)
     return TfidfMatcher(tickets, threshold=0.0, ngram_max=ngram_max)
 
 
@@ -217,15 +223,18 @@ def evaluate(
     ngram_max: int,
     thresholds: list[float],
     csv_dir: Path | None,
+    method: str = "tfidf",
+    model=None,
 ) -> None:
     history, test = time_split(examples, train_frac)
     hist_labels = {e.label for e in history}
-    matcher = build_matcher(history, ngram_max)
+    matcher = build_matcher(history, ngram_max, method, model)
     test_unique = dedupe(test)
     in_scope = sum(e.label in hist_labels for e in test)
     base_label, base_acc = majority_baseline(history, test)
 
-    print(f"\n## {name}  (ngram_max={ngram_max}, time split {train_frac:.0%} history / {1 - train_frac:.0%} test)\n")
+    config = f"method=embedding ({EMBEDDING_MODEL})" if method == "embedding" else f"method=tfidf, ngram_max={ngram_max}"
+    print(f"\n## {name}  ({config}, time split {train_frac:.0%} history / {1 - train_frac:.0%} test)\n")
     print(f"- history: {len(history)} items, {len(hist_labels)} distinct labels")
     print(f"- test: {len(test)} items ({in_scope} in scope, {len(test) - in_scope} out of scope); "
           f"{len(test_unique)} distinct after normalization")
@@ -241,7 +250,8 @@ def evaluate(
         if csv_dir is not None:
             slug = name.lower().replace(" ", "_").replace(":", "_")
             suffix = "all" if subset is test else "dedup"
-            write_csv(rows, csv_dir / f"{slug}_ngram{ngram_max}_{suffix}.csv")
+            tag = "embedding" if method == "embedding" else f"ngram{ngram_max}"
+            write_csv(rows, csv_dir / f"{slug}_{tag}_{suffix}.csv")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -249,13 +259,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dataset", choices=["synthetic", "loghub"], default="synthetic")
     p.add_argument("--systems", nargs="+", default=LOGHUB_SYSTEMS, help="Loghub systems to evaluate")
     p.add_argument("--train-frac", type=float, default=0.7)
-    p.add_argument("--ngram-max", type=int, default=1, help="1 = unigrams, 2 = unigrams + bigrams")
+    p.add_argument("--method", choices=["tfidf", "embedding"], default="tfidf",
+                   help="embedding needs the optional extra: pip install '.[embeddings]'")
+    p.add_argument("--ngram-max", type=int, default=1, help="TF-IDF only: 1 = unigrams, 2 = unigrams + bigrams")
     p.add_argument("--csv-dir", type=Path, default=None, help="also write one CSV per table here")
     args = p.parse_args(argv)
+    # Load the embedding model once and reuse it for every dataset/system.
+    model = None
+    if args.method == "embedding":
+        from matcher import load_embedding_model
+
+        model = load_embedding_model()
 
     if args.dataset == "synthetic":
         print("# SYNTHETIC smoke test - hand-written data, NOT evidence of real-world accuracy")
-        evaluate("synthetic", load_synthetic(), args.train_frac, args.ngram_max, DEFAULT_THRESHOLDS, args.csv_dir)
+        evaluate("synthetic", load_synthetic(), args.train_frac, args.ngram_max, DEFAULT_THRESHOLDS, args.csv_dir, args.method, model)
         return 0
 
     print("# Loghub 2k structured samples (https://github.com/logpai/loghub; research/academic use)")
@@ -266,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         except FileNotFoundError:
             print(f"\n{system}: data not found in {LOGHUB_DIR}; run scripts/fetch_loghub.py first", file=sys.stderr)
             return 1
-        evaluate(f"loghub {system}", examples, args.train_frac, args.ngram_max, DEFAULT_THRESHOLDS, args.csv_dir)
+        evaluate(f"loghub {system}", examples, args.train_frac, args.ngram_max, DEFAULT_THRESHOLDS, args.csv_dir, args.method, model)
     return 0
 
 
