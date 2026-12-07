@@ -75,9 +75,11 @@ _NORMALIZERS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b"), " <ip> "),
     # IPv6 (simplified: at least three colon-separated hex groups)
     (re.compile(r"\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b"), " <ip> "),
-    # Hex literals and long hex strings that contain at least one digit (hashes, addresses)
+    # Hex literals, and long hex strings with both a letter and a digit (hashes, addresses).
+    # Pure digit runs are left for the <num> rule so that 1234567 and 12345678 normalize
+    # the same way.
     (re.compile(r"\b0x[0-9a-f]+\b"), " <hex> "),
-    (re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{8,}\b"), " <hex> "),
+    (re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8,}\b"), " <hex> "),
     # Hostnames, heuristic 1: dotted names ending in a common TLD / internal suffix.
     # Anchored on whole tokens so Java class names like org.apache.hadoop survive.
     (re.compile(_START_OF_TOKEN + r"(?:[a-z0-9-]+\.)+(?:com|net|org|io|local|internal|lan|corp|cloud)" + _NOT_PART_OF_TOKEN), " <host> "),
@@ -88,12 +90,16 @@ _NORMALIZERS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ns|us|ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b"), " <dur> "),
     # Sizes: 512MB, 4.2 GiB, 1024 bytes
     (re.compile(r"\b\d+(?:\.\d+)?\s?(?:bytes|[kmgt]i?b)\b"), " <size> "),
-    # Any remaining number
-    (re.compile(r"\b\d+(?:\.\d+)?\b"), " <num> "),
+    # Any remaining digits, including digits glued to identifiers: blk_449049 and
+    # subdir62 become "blk <num>" and "subdir <num>". No \b here on purpose: "_" is a
+    # word character, so \b\d+ would never fire inside blk_449049 (found while
+    # evaluating on Loghub HDFS, where every block ID became a unique rare token).
+    (re.compile(r"\d+(?:\.\d+)?"), " <num> "),
 ]
 
-# Tokens are either a placeholder or a word that starts with a letter.
-_TOKEN_RE = re.compile(r"<[a-z]+>|[a-z][a-z0-9_]*")
+# Tokens are a placeholder or a run of 2+ letters; "_" and digits act as separators and
+# single letters (e.g. the "t" of "can't") are dropped as noise.
+_TOKEN_RE = re.compile(r"<[a-z]+>|[a-z]{2,}")
 
 # A deliberately small stop-word list. IDF already down-weights common words, but with
 # a historical set of only a few dozen tickets IDF is noisy, so we drop the most

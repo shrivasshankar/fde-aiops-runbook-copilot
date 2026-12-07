@@ -54,6 +54,11 @@ def test_normalize_collapses_volatile_values():
         ("freed 4.2 GiB", ["freed", "<size>"]),
         ("host web01.corp.internal down", ["host", "<host>", "down"]),
         ("retry 3 of 5", ["retry", "<num>", "<num>"]),
+        # Regression: digits glued to identifiers must not become unique rare tokens.
+        ("deleting blk_449049393237281194 in subdir62", ["deleting", "blk", "<num>", "subdir", "<num>"]),
+        ("deleting blk_-1046472716157313227 in subdir7", ["deleting", "blk", "<num>", "subdir", "<num>"]),
+        # Pure-digit runs of any length are numbers, not hex.
+        ("size 1234567 vs 12345678", ["size", "<num>", "vs", "<num>"]),
         # Java class names are signal, not hostnames, and must survive.
         ("org.apache.hadoop.hdfs error", ["org", "apache", "hadoop", "hdfs", "error"]),
     ],
