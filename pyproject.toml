@@ -1,0 +1,18 @@
+[project]
+name = "fde-aiops-runbook-copilot"
+version = "0.1.0"
+description = "Human-in-the-loop AIOps runbook co-pilot blueprint (Track A: log/ticket similarity matcher)"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+# The matcher and evaluators use the Python standard library only.
+dependencies = []
+
+[project.optional-dependencies]
+# Only needed to run the unit tests.
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The modules live at the repo root (matching the existing evaluate_shadow_mode.py layout),
+# so put the root on sys.path for the tests.
+pythonpath = ["."]
